@@ -1,104 +1,58 @@
-import json
-
-import cv2
-from transformers import DetrImageProcessor, DetrForObjectDetection
-import torch
 import asyncio
-from PIL import Image
-from coordinates import DrawLineWidget
+import cv2
 
-CAM_NUMBER = 1
+from infrastructure.video.file_video_source import FileVideoSource
+from infrastructure.detection.detr_detector import VehicleDetector
+from infrastructure.persistence.json_traffic_line_repo import JsonTrafficLineRepository
+from adapters.opencv_renderer import OpenCvFrameRenderer
+from adapters.opencv_line_drawer import OpenCvLineDrawer
+from domain.services import LineIntersectionService
+from application.use_cases import SetupTrafficLineUseCase, RunTrafficAnalysisUseCase
 
-
-def extract_traffic_coordinates():
-    # get the coordinates of the line from the user
-    return json.load(open('coordinates.json', 'r'))['coordinates']
-
-
-async def capture_and_detect(vid):
-    processor = DetrImageProcessor.from_pretrained("facebook/detr-resnet-50", revision="no_timm")
-    model = DetrForObjectDetection.from_pretrained("facebook/detr-resnet-50", revision="no_timm")
-    # trafic_coordinates = extract_traffic_coordinates()
-
-    while True:
-        # Capture the video frame by frame
-        ret, frame = vid.read()
-
-        # detect objects in the frame
-        result = await detect_objects_async(processor, model, frame)
-
-        for key in result:
-            for item in result[key]:
-                x1, y1, x2, y2 = item["box"]
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 0, 0), 1)
-                cv2.putText(frame, key, (x1, y1), cv2.FONT_HERSHEY_PLAIN, 1, (255, 0, 0), 1, cv2.LINE_AA)
-
-        # Draw the traffic line
-        # cv2.line(frame, trafic_coordinates[0][0], trafic_coordinates[0][1], (0, 0, 240), 2)
-
-        # Display the resulting frame
-        cv2.imshow('frame', frame)
-
-        # the 'q' button is set as the quitting button you may use any desired button of your choice
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+VIDEO_PATH = "./Assets/car_traffic_highway.mp4"
+COORD_PATH = "coordinates.json"
 
 
-async def detect_objects_async(processor, model, frame):
-    image = Image.fromarray(frame)
-    inputs = processor(images=image, return_tensors="pt")
-    outputs = model(**inputs)
+def main():
+    # --- Build infrastructure components (the "wiring") ---
+    video_source = FileVideoSource(VIDEO_PATH)
+    detector     = VehicleDetector(threshold=0.945)
+    repo         = JsonTrafficLineRepository(COORD_PATH)
+    renderer     = OpenCvFrameRenderer()
+    line_drawer  = OpenCvLineDrawer()
+    intersection = LineIntersectionService()
 
-    target_sizes = torch.tensor([image.size[::-1]])
-    results = processor.post_process_object_detection(outputs, target_sizes=target_sizes, threshold=0.945)[0]
+    # --- Load or set up the traffic line ---
+    traffic_line = repo.load()
+    if traffic_line is None:
+        print("Traffic line not found. Please draw a line on the first frame.")
+        setup = SetupTrafficLineUseCase(
+            video_source=video_source,
+            line_drawing_ui=line_drawer,
+            repository=repo,
+        )
+        traffic_line = setup.execute(line_name="main_line")
+        if traffic_line is None:
+            print("Line setup cancelled. Running without line counting.")
 
-    output = {}
-    for score, label, box in zip(results["scores"], results["labels"], results["boxes"]):
-        object_label = str(model.config.id2label[label.item()])
-        box = [int(i) for i in box.tolist()]
+    # --- Run the analysis loop ---
+    analysis = RunTrafficAnalysisUseCase(
+        video_source=video_source,
+        detector=detector,
+        renderer=renderer,
+        intersection_service=intersection,
+        traffic_line=traffic_line,
+    )
+    session = asyncio.run(analysis.execute())
 
-        if object_label in ["car", "bus", "truck", "motorcycle", "bicycle"]:
-            if str(object_label) not in output:
-                output[str(object_label)] = []
+    print(f"\nSession complete. Total vehicles detected: {len(session.events)}")
+    if traffic_line:
+        print(f"Vehicles counted crossing line: {session.vehicle_count}")
 
-            output[str(object_label)].append({"score": round(score.item(), 3), "box": box})
-
-    return output
-
-
-# Get the coordinates of the line from the user
-def get_line_coordinates():
-    # get the video capture object from the camera
-    cam_input = cv2.VideoCapture(CAM_NUMBER)
-
-    # Capture the video frame by frame
-    frame = cam_input.read()[1]
-
-    draw_line_widget = DrawLineWidget(frame)
-    while True:
-        cv2.imshow('image', draw_line_widget.show_image())
-        key = cv2.waitKey(1)
-
-        # Close program with keyboard 'q'
-        if key == ord('q'):
-            cv2.destroyAllWindows()
-            exit(1)
-
-if __name__ == '__main__':
-    # Get the coordinates of the line from the user
-    # get_line_coordinates()
-
-    # define a video capture object
-    # vid = cv2.VideoCapture(CAM_NUMBER)
-    
-    # load the vidéo from file
-    vid = cv2.VideoCapture("./Assets/car_traffic_highway.mp4")
-    
-    # Run the capture and detection asynchronously
-    asyncio.run(capture_and_detect(vid))
-
-    # After the loop release the cap object
-    vid.release()
-
-    # Destroy all the windows
+    # --- Cleanup ---
+    video_source.release()
     cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

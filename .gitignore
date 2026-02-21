@@ -6,3 +6,11 @@ venv/
 /.idea/inspectionProfiles/Project_Default.xml
 /.idea/traffic analyser.iml
 /.idea/vcs.xml
+/.vscode/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.db
+.claude/
+.idea/
